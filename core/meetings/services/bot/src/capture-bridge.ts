@@ -567,7 +567,7 @@ export interface BrowserSession {
   page: Page;
   /** The meeting navigation guard (meeting-navigation.ts): its first top-level refusal, if any. */
   navigation: NavigationGuard;
-  close(): Promise<void>;
+  close(opts?: { skipWriteback?: boolean; skipWritebackReason?: string }): Promise<void>;
 }
 
 /**
@@ -630,10 +630,25 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
 
   // getAuthenticatedBrowserArgs() is the minimal clean set remote-browser uses for signed-in
   // joins; getJoinBrowserArgs() adds the fake-device / autoplay flags the join lane needs. The
-  // join args win on conflict (later wins in Chromium arg parsing).
-  const baseArgs = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs()];
+  // join args win on conflict (later wins in Chromium arg parsing), except --incognito must not
+  // be passed for authenticated joins or Chromium ignores the restored cookies in dataDir.
+  const rawArgs = [...getAuthenticatedBrowserArgs(), ...getJoinBrowserArgs()];
+  const baseArgs = inv.authenticated ? rawArgs.filter((a) => a !== '--incognito') : rawArgs;
   const args = [...(authDomains ? withSiteIsolation(baseArgs) : baseArgs), ...pinArgs];
   const { context, page } = await launchPersistentBrowser({ dataDir, args });
+  // Explicitly grant media permissions so a restored persistent profile with a stored denial
+  // cannot trigger NotAllowedError on join (--use-fake-ui-for-media-stream only auto-accepts new prompts).
+  const permOrigins = new Set<string>();
+  if (inv.meetingUrl) {
+    try { permOrigins.add(new URL(inv.meetingUrl).origin); } catch { /* ignore invalid url */ }
+  }
+  if (inv.platform === 'teams') {
+    permOrigins.add('https://teams.microsoft.com');
+    permOrigins.add('https://teams.live.com');
+  }
+  for (const origin of permOrigins) {
+    await context.grantPermissions(['microphone', 'camera'], { origin }).catch(() => { /* best-effort */ });
+  }
   const navigation = await guardMeetingNavigation(context, navigationPolicy);
 
   // ...and its navigations are held to those domains from before the first one.
@@ -703,8 +718,10 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
     context,
     page,
     navigation,
-    async close() {
+    async close(opts?: { skipWriteback?: boolean; skipWritebackReason?: string }) {
+      const browser = typeof context.browser === 'function' ? context.browser() : null;
       await context.close().catch(() => { /* best-effort */ });
+      await browser?.close().catch(() => { /* best-effort — ensures browser process exits cleanly */ });
       // Write-back on clean teardown (#725): Google rotates session cookies during use, so the
       // durable copy is refreshed from the LIVE profile dir after the context flushes — the next
       // spawn restores the freshest state instead of a decaying snapshot. The bot's userdata key is
@@ -714,13 +731,17 @@ export async function launchBrowser(inv: Invocation): Promise<BrowserSession> {
       // SIGKILL never reaches close(), so a hard-killed meeting keeps the last durable copy.
       // Failures are attributed warnings, one bounded attempt — teardown never hangs on it.
       if (inv.authenticated && (inv.userdataS3Path || inv.sessionRestoreUrl)) {
-        try {
-          const r = await writeBackSession(inv, dataDir);
-          console.log(r.skipped
-            ? `[bot] session write-back skipped: ${r.skipped}`
-            : `[bot] session write-back: ${r.sent} session file(s) accepted by meeting-api`);
-        } catch (e) {
-          console.error(`[bot] session write-back failed (durable copy stays at last restore): ${String(e)}`);
+        if (opts?.skipWriteback) {
+          console.log(`[bot] session write-back skipped: ${opts.skipWritebackReason ?? 'run did not succeed'}`);
+        } else {
+          try {
+            const r = await writeBackSession(inv, dataDir);
+            console.log(r.skipped
+              ? `[bot] session write-back skipped: ${r.skipped}`
+              : `[bot] session write-back: ${r.sent} session file(s) accepted by meeting-api`);
+          } catch (e) {
+            console.error(`[bot] session write-back failed (durable copy stays at last restore): ${String(e)}`);
+          }
         }
       }
       removeProfileDir(dataDir);   // per-bot dir — leaking one per bot fills the disk in vexa-lite
